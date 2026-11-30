@@ -133,7 +133,14 @@ estatisticas_cla = normalizar_estrutura_estats(
 )
 
 def salvar_listas():
-    salvar_no_db("listas_ativas", {str(k): v for k, v in listas_ativas.items()})
+    serializavel = {}
+    for k, v in listas_ativas.items():
+        if isinstance(v, dict):
+            copia = {dk: dv for dk, dv in v.items() if dk != "view"}
+            serializavel[str(k)] = copia
+        else:
+            serializavel[str(k)] = v
+    salvar_no_db("listas_ativas", serializavel)
 
 def salvar_estats():
     global estatisticas_cla
@@ -154,7 +161,7 @@ CANAL_DADOS_FECHADO_ID = 1572265046002638878
 CANAL_RESULTADOS_ID = 1572265122066604212
 CANAL_MELHORES_SEMANA_ID = 1572363417606430861
 
-VERSAO_ATUAL = "v5.8-NumeroPartidasEApagar"
+VERSAO_ATUAL = "v5.8-NumeroPartidasEApagar-FixView"
 ARQUIVO_VERSAO = "ultima_versao.txt"
 
 ORDEM_CATEGORIAS_MELHORES = ["GOLEIRO", "ZAGUEIRO", "VOLANTE", "MEIA", "ATAQUE"]
@@ -544,9 +551,243 @@ async def enviar_ranking_atualizado(canal_fallback=None):
 
     return False
 
+# --- FORMAÇÕES E CONFIGURAÇÕES DE LISTAS ---
+FORMAGOES = {
+    "352":  {"GOL": 1, "ZAG": 3, "VOL": 2, "ALA": 2, "MEI": 1, "ATA": 2},
+    "433":  {"GOL": 1, "LAT": 2, "ZAG": 2, "VOL": 1, "MEI": 2, "ATA": 3},
+    "442":  {"GOL": 1, "LAT": 2, "ZAG": 2, "VOL": 2, "ALA": 2, "ATA": 2},
+    "4231": {"GOL": 1, "LAT": 2, "ZAG": 2, "VOL": 2, "MEI": 3, "ATA": 1},
+    "532":  {"GOL": 1, "LAT": 2, "ZAG": 3, "VOL": 1, "MEI": 2, "ATA": 2},
+}
+
+POS_EMOJIS = {
+    "GOL": "🧤",
+    "LAT": "👟",
+    "ZAG": "🛡️",
+    "VOL": "🧱",
+    "ALA": "⚡",
+    "MEI": "⚙️",
+    "ATA": "🎯"
+}
+
+NOMES_TIMES = ["Time 1", "Time 2", "Time 3", "Time 4"]
+EMOJIS_CAP = ["👑", "🎗️", "⭐", "🌟"]
+
+def extrair_id(texto):
+    if not texto:
+        return None
+    match = re.search(r'\d+', str(texto))
+    return int(match.group()) if match else None
+
+def jogador_ja_esta_na_lista(titulares, reservas, target_id):
+    return any(extrair_id(item['user']) == target_id for item in titulares) or any(extrair_id(item['user']) == target_id for item in reservas)
+
+def gerar_embed_dinamico(titulo, esquema, categoria, titulares, reservas, capitaes, qtd_times_ativos=2):
+    embed = discord.Embed(
+        title=f"📋 {titulo.upper()}",
+        description=f"⚽ **Formação:** `{esquema}` (11 por time) | **Foco:** `{categoria}` | 🛡️ **Times Ativos:** `{qtd_times_ativos}` (Máx: 4)\n👥 **Titulares:** `{len(titulares)}` | ⏳ **Reservas:** `{len(reservas)}`\n\u200b",
+        color=discord.Color.green()
+    )
+
+    val_capitaes_list = []
+    capitaes_int = {int(k): v for k, v in capitaes.items()}
+    for i in range(qtd_times_ativos):
+        nome_t = NOMES_TIMES[i]
+        cap = capitaes_int.get(i) or "*A definir (clique no botão)*"
+        emoji_cap = EMOJIS_CAP[i]
+        val_capitaes_list.append(f"{emoji_cap} **{nome_t}:** {cap}")
+
+    embed.add_field(name="⭐ CAPITÃES", value="\n".join(val_capitaes_list), inline=False)
+    embed.add_field(name="\u200b", value="▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬", inline=False)
+
+    config_formacao = FORMAGOES.get(esquema, FORMAGOES["352"])
+    linhas_vagas = []
+
+    for pos, qtd_por_time in config_formacao.items():
+        emoji = POS_EMOJIS.get(pos, "⚽")
+        limite_vagas = qtd_por_time * qtd_times_ativos
+
+        ocupantes_pos = [item for item in titulares if item['pos'] == pos]
+
+        for i in range(limite_vagas):
+            num_str = f" {i+1}" if limite_vagas > qtd_times_ativos else ""
+            jogador_nome = ocupantes_pos[i]['user'] if i < len(ocupantes_pos) else "*Vago*"
+            linhas_vagas.append(f"{emoji} `{pos}{num_str}:` {jogador_nome}")
+
+    embed.add_field(name="👥 QUADRO DE INSCRITOS", value="\n".join(linhas_vagas), inline=False)
+    embed.add_field(name="\u200b", value="▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬", inline=False)
+
+    if reservas:
+        linhas_res = []
+        for idx, res in enumerate(reservas, start=1):
+            emoji = POS_EMOJIS.get(res['pos'], "⚽")
+            linhas_res.append(f"`{idx}.` {emoji} `{res['pos']}` — {res['user']}")
+        val_reservas = "\n".join(linhas_res)
+    else:
+        val_reservas = "*Nenhum reserva no momento.*"
+
+    embed.add_field(name="⏳ LISTA DE SUPLENTES / RESERVAS", value=val_reservas, inline=False)
+    embed.set_footer(text="Clique nos botões abaixo para preencher a vaga ou escolher os capitães!")
+    return embed
+
+class ListaButtonsDinamica(discord.ui.View):
+    def __init__(self, esquema="352", qtd_times=2):
+        super().__init__(timeout=None)
+        esquema_val = str(esquema) if str(esquema) in FORMAGOES else "352"
+
+        for i in range(4):
+            nome_t = NOMES_TIMES[i]
+            emoji_cap = EMOJIS_CAP[i]
+            style = discord.ButtonStyle.primary if i < qtd_times else discord.ButtonStyle.secondary
+            self.add_item(discord.ui.Button(
+                label=f"Cap. {nome_t}",
+                emoji=emoji_cap,
+                style=style,
+                custom_id=f"btn_cap_time{i+1}",
+                row=0
+            ))
+
+        self.add_item(discord.ui.Button(
+            label="Sair da Lista",
+            emoji="❌",
+            style=discord.ButtonStyle.danger,
+            custom_id="btn_sair",
+            row=1
+        ))
+
+        config_formacao = FORMAGOES[esquema_val]
+        row_curr = 2
+        count_in_row = 0
+
+        for pos in config_formacao.keys():
+            emoji = POS_EMOJIS.get(pos, "⚽")
+            btn = discord.ui.Button(label=pos, emoji=emoji, style=discord.ButtonStyle.secondary, custom_id=f"btn_pos_{pos}", row=row_curr)
+            self.add_item(btn)
+            count_in_row += 1
+            if count_in_row >= 4:
+                row_curr += 1
+                count_in_row = 0
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        global listas_ativas
+        listas_ativas = carregar_dados_iniciais()
+        msg_id = int(interaction.message.id)
+        if msg_id not in listas_ativas:
+            await interaction.response.send_message("⚠️ Esta lista expirou na memória do bot. Crie uma nova com !criarlista.", ephemeral=True)
+            return False
+
+        dados = listas_ativas[msg_id]
+        if dados["fechada"]:
+            await interaction.response.send_message("🔒 Esta lista já está fechada!", ephemeral=True)
+            return False
+
+        custom_id = interaction.data["custom_id"]
+        user_mention = interaction.user.mention
+        user_id = interaction.user.id
+
+        esquema_dados = str(dados.get("esquema", "352"))
+        config_formacao = FORMAGOES.get(esquema_dados, FORMAGOES["352"])
+        qtd_times_ativos = int(dados.get("qtd_times_ativos", 2) or 2)
+        capitaes_dict = {int(k): v for k, v in (dados.get("capitaes", {}) or {}).items()}
+
+        if custom_id.startswith("btn_cap_time"):
+            time_idx = int(custom_id.replace("btn_cap_time", "")) - 1
+            if time_idx >= qtd_times_ativos:
+                await interaction.response.send_message(f"⚠️ O Time {time_idx+1} ainda não está aberto!", ephemeral=True)
+                return False
+
+            nome_t = NOMES_TIMES[time_idx]
+
+            if not jogador_ja_esta_na_lista(dados["titulares"], dados["reservas"], user_id):
+                await interaction.response.send_message(f"⚠️ Você precisa estar na lista para ser capitão do **{nome_t}**!", ephemeral=True)
+                return False
+
+            cap_atual_id = extrair_id(capitaes_dict.get(time_idx))
+
+            if cap_atual_id == user_id:
+                capitaes_dict[time_idx] = None
+            elif cap_atual_id is not None:
+                await interaction.response.send_message(f"⚠️ O **{nome_t}** já tem um capitão definido!", ephemeral=True)
+                return False
+            else:
+                for k in list(capitaes_dict.keys()):
+                    if extrair_id(capitaes_dict.get(k)) == user_id:
+                        capitaes_dict[k] = None
+                capitaes_dict[time_idx] = user_mention
+
+            dados["capitaes"] = capitaes_dict
+
+        elif custom_id == "btn_sair":
+            usuario_removido = None
+            for item in dados["titulares"]:
+                if extrair_id(item['user']) == user_id:
+                    usuario_removido = item
+                    break
+
+            dados["titulares"] = [item for item in dados["titulares"] if extrair_id(item['user']) != user_id]
+            dados["reservas"] = [item for item in dados["reservas"] if extrair_id(item['user']) != user_id]
+
+            if usuario_removido:
+                pos_vaga = usuario_removido['pos']
+                for idx, res in enumerate(dados["reservas"]):
+                    if res['pos'] == pos_vaga:
+                        promovido = dados["reservas"].pop(idx)
+                        dados["titulares"].append(promovido)
+                        break
+
+            for k, v in list(capitaes_dict.items()):
+                if extrair_id(v) == user_id:
+                    capitaes_dict[k] = None
+            dados["capitaes"] = capitaes_dict
+
+        elif custom_id.startswith("btn_pos_"):
+            pos_key = custom_id.replace("btn_pos_", "")
+
+            if jogador_ja_esta_na_lista(dados["titulares"], dados["reservas"], user_id):
+                await interaction.response.send_message("⚠️ Você já está inscrito nesta lista!", ephemeral=True)
+                return False
+
+            qtd_por_time = config_formacao.get(pos_key, 1)
+            limite_absoluto_pos = qtd_por_time * 4
+
+            total_posicao = sum(1 for item in dados["titulares"] if item['pos'] == pos_key) + sum(1 for item in dados["reservas"] if item['pos'] == pos_key)
+
+            if total_posicao >= limite_absoluto_pos:
+                await interaction.response.send_message(f"⚠️ A posição **{pos_key}** já atingiu o limite máximo absoluto de inscrições ({limite_absoluto_pos} jogadores para 4 times)!", ephemeral=True)
+                return False
+
+            limite_titulares_pos = qtd_por_time * qtd_times_ativos
+            ocupantes_pos = [item for item in dados["titulares"] if item['pos'] == pos_key]
+
+            if len(ocupantes_pos) < limite_titulares_pos:
+                dados["titulares"].append({"user": user_mention, "pos": pos_key})
+            else:
+                dados["reservas"].append({"user": user_mention, "pos": pos_key})
+
+        listas_ativas[msg_id] = dados
+        salvar_listas()
+
+        novo_embed = gerar_embed_dinamico(
+            dados["titulo"],
+            esquema_dados,
+            dados["categoria"],
+            dados["titulares"],
+            dados["reservas"],
+            dados["capitaes"],
+            qtd_times_ativos
+        )
+
+        nova_view = ListaButtonsDinamica(esquema_dados, qtd_times=qtd_times_ativos)
+        await interaction.response.edit_message(embed=novo_embed, view=nova_view)
+        return True
+
 @bot.event
 async def on_ready():
     print(f"Bot conectado como {bot.user}!")
+
+    for esquema in FORMAGOES.keys():
+        for qtd_t in [2, 3, 4]:
+            bot.add_view(ListaButtonsDinamica(esquema, qtd_times=qtd_t))
 
     if CANAL_AVISO_ID:
         channel = await obter_canal(CANAL_AVISO_ID)
@@ -561,6 +802,7 @@ async def on_ready():
                     changelog_msg = (
                         f"🚀 **RoiPau FC Bot atualizado com sucesso!** (Versão {VERSAO_ATUAL})\n\n"
                         "📋 **O que há de novo:**\n"
+                        "• **Botões Persistentes:** Listas continuam funcionando mesmo após reinício no Render.\n"
                         "• **Numeração de Partidas (`#1`, `#2`...):** Cada partida fica numerada no canal de resultados e salva no banco.\n"
                         "• **Comando `!apagarpartida <número>`:** Desfaz uma partida duplicada ou lançada errado e atualiza o ranking automaticamente."
                     )
@@ -729,232 +971,6 @@ async def on_message(message):
             await message.channel.send("⚠️ Nenhuma linha válida encontrada no formato `Nome | Posição | Gols | Assistências | Nota`!", delete_after=10)
 
     await bot.process_commands(message)
-
-# --- FORMAÇÕES E CONFIGURAÇÕES DE LISTAS ---
-FORMAGOES = {
-    "352":  {"GOL": 1, "ZAG": 3, "VOL": 2, "ALA": 2, "MEI": 1, "ATA": 2},
-    "433":  {"GOL": 1, "LAT": 2, "ZAG": 2, "VOL": 1, "MEI": 2, "ATA": 3},
-    "442":  {"GOL": 1, "LAT": 2, "ZAG": 2, "VOL": 2, "ALA": 2, "ATA": 2},
-    "4231": {"GOL": 1, "LAT": 2, "ZAG": 2, "VOL": 2, "MEI": 3, "ATA": 1},
-    "532":  {"GOL": 1, "LAT": 2, "ZAG": 3, "VOL": 1, "MEI": 2, "ATA": 2},
-}
-
-POS_EMOJIS = {
-    "GOL": "🧤",
-    "LAT": "👟",
-    "ZAG": "🛡️",
-    "VOL": "🧱",
-    "ALA": "⚡",
-    "MEI": "⚙️",
-    "ATA": "🎯"
-}
-
-NOMES_TIMES = ["Time 1", "Time 2", "Time 3", "Time 4"]
-EMOJIS_CAP = ["👑", "🎗️", "⭐", "🌟"]
-
-def extrair_id(texto):
-    if not texto:
-        return None
-    match = re.search(r'\d+', str(texto))
-    return int(match.group()) if match else None
-
-def jogador_ja_esta_na_lista(titulares, reservas, target_id):
-    return any(extrair_id(item['user']) == target_id for item in titulares) or any(extrair_id(item['user']) == target_id for item in reservas)
-
-def gerar_embed_dinamico(titulo, esquema, categoria, titulares, reservas, capitaes, qtd_times_ativos=2):
-    embed = discord.Embed(
-        title=f"📋 {titulo.upper()}",
-        description=f"⚽ **Formação:** `{esquema}` (11 por time) | **Foco:** `{categoria}` | 🛡️ **Times Ativos:** `{qtd_times_ativos}` (Máx: 4)\n👥 **Titulares:** `{len(titulares)}` | ⏳ **Reservas:** `{len(reservas)}`\n\u200b",
-        color=discord.Color.green()
-    )
-
-    val_capitaes_list = []
-    capitaes_int = {int(k): v for k, v in capitaes.items()}
-    for i in range(qtd_times_ativos):
-        nome_t = NOMES_TIMES[i]
-        cap = capitaes_int.get(i) or "*A definir (clique no botão)*"
-        emoji_cap = EMOJIS_CAP[i]
-        val_capitaes_list.append(f"{emoji_cap} **{nome_t}:** {cap}")
-
-    embed.add_field(name="⭐ CAPITÃES", value="\n".join(val_capitaes_list), inline=False)
-    embed.add_field(name="\u200b", value="▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬", inline=False)
-
-    config_formacao = FORMAGOES.get(esquema, FORMAGOES["352"])
-    linhas_vagas = []
-
-    for pos, qtd_por_time in config_formacao.items():
-        emoji = POS_EMOJIS.get(pos, "⚽")
-        limite_vagas = qtd_por_time * qtd_times_ativos
-
-        ocupantes_pos = [item for item in titulares if item['pos'] == pos]
-
-        for i in range(limite_vagas):
-            num_str = f" {i+1}" if limite_vagas > qtd_times_ativos else ""
-            jogador_nome = ocupantes_pos[i]['user'] if i < len(ocupantes_pos) else "*Vago*"
-            linhas_vagas.append(f"{emoji} `{pos}{num_str}:` {jogador_nome}")
-
-    embed.add_field(name="👥 QUADRO DE INSCRITOS", value="\n".join(linhas_vagas), inline=False)
-    embed.add_field(name="\u200b", value="▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬", inline=False)
-
-    if reservas:
-        linhas_res = []
-        for idx, res in enumerate(reservas, start=1):
-            emoji = POS_EMOJIS.get(res['pos'], "⚽")
-            linhas_res.append(f"`{idx}.` {emoji} `{res['pos']}` — {res['user']}")
-        val_reservas = "\n".join(linhas_res)
-    else:
-        val_reservas = "*Nenhum reserva no momento.*"
-
-    embed.add_field(name="⏳ LISTA DE SUPLENTES / RESERVAS", value=val_reservas, inline=False)
-    embed.set_footer(text="Clique nos botões abaixo para preencher a vaga ou escolher os capitães!")
-    return embed
-
-class ListaButtonsDinamica(discord.ui.View):
-    def __init__(self, esquema, qtd_times=2):
-        super().__init__(timeout=None)
-
-        for i in range(4):
-            nome_t = NOMES_TIMES[i]
-            emoji_cap = EMOJIS_CAP[i]
-            style = discord.ButtonStyle.primary if i < qtd_times else discord.ButtonStyle.secondary
-            self.add_item(discord.ui.Button(
-                label=f"Cap. {nome_t}",
-                emoji=emoji_cap,
-                style=style,
-                custom_id=f"btn_cap_time{i+1}",
-                row=0
-            ))
-
-        self.add_item(discord.ui.Button(
-            label="Sair da Lista",
-            emoji="❌",
-            style=discord.ButtonStyle.danger,
-            custom_id="btn_sair",
-            row=1
-        ))
-
-        config_formacao = FORMAGOES.get(esquema, FORMAGOES["352"])
-        row_curr = 2
-        count_in_row = 0
-
-        for pos in config_formacao.keys():
-            emoji = POS_EMOJIS.get(pos, "⚽")
-            btn = discord.ui.Button(label=pos, emoji=emoji, style=discord.ButtonStyle.secondary, custom_id=f"btn_pos_{pos}", row=row_curr)
-            self.add_item(btn)
-            count_in_row += 1
-            if count_in_row >= 4:
-                row_curr += 1
-                count_in_row = 0
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        global listas_ativas
-        listas_ativas = carregar_dados_iniciais()
-        msg_id = interaction.message.id
-        if msg_id not in listas_ativas:
-            await interaction.response.send_message("⚠️ Esta lista expirou na memória do bot. Crie uma nova com !criarlista.", ephemeral=True)
-            return False
-
-        dados = listas_ativas[msg_id]
-        if dados["fechada"]:
-            await interaction.response.send_message("🔒 Esta lista já está fechada!", ephemeral=True)
-            return False
-
-        custom_id = interaction.data["custom_id"]
-        user_mention = interaction.user.mention
-        user_id = interaction.user.id
-
-        config_formacao = FORMAGOES.get(dados["esquema"], FORMAGOES["352"])
-        qtd_times_ativos = dados["qtd_times_ativos"]
-        capitaes_dict = {int(k): v for k, v in dados["capitaes"].items()}
-
-        if custom_id.startswith("btn_cap_time"):
-            time_idx = int(custom_id.replace("btn_cap_time", "")) - 1
-            if time_idx >= qtd_times_ativos:
-                await interaction.response.send_message(f"⚠️ O Time {time_idx+1} ainda não está aberto!", ephemeral=True)
-                return False
-
-            nome_t = NOMES_TIMES[time_idx]
-
-            if not jogador_ja_esta_na_lista(dados["titulares"], dados["reservas"], user_id):
-                await interaction.response.send_message(f"⚠️ Você precisa estar na lista para ser capitão do **{nome_t}**!", ephemeral=True)
-                return False
-
-            cap_atual_id = extrair_id(capitaes_dict.get(time_idx))
-
-            if cap_atual_id == user_id:
-                capitaes_dict[time_idx] = None
-            elif cap_atual_id is not None:
-                await interaction.response.send_message(f"⚠️ O **{nome_t}** já tem um capitão definido!", ephemeral=True)
-                return False
-            else:
-                for k in list(capitaes_dict.keys()):
-                    if extrair_id(capitaes_dict.get(k)) == user_id:
-                        capitaes_dict[k] = None
-                capitaes_dict[time_idx] = user_mention
-
-            dados["capitaes"] = capitaes_dict
-
-        elif custom_id == "btn_sair":
-            usuario_removido = None
-            for item in dados["titulares"]:
-                if extrair_id(item['user']) == user_id:
-                    usuario_removido = item
-                    break
-
-            dados["titulares"] = [item for item in dados["titulares"] if extrair_id(item['user']) != user_id]
-            dados["reservas"] = [item for item in dados["reservas"] if extrair_id(item['user']) != user_id]
-
-            if usuario_removido:
-                pos_vaga = usuario_removido['pos']
-                for idx, res in enumerate(dados["reservas"]):
-                    if res['pos'] == pos_vaga:
-                        promovido = dados["reservas"].pop(idx)
-                        dados["titulares"].append(promovido)
-                        break
-
-            for k, v in list(capitaes_dict.items()):
-                if extrair_id(v) == user_id:
-                    capitaes_dict[k] = None
-            dados["capitaes"] = capitaes_dict
-
-        elif custom_id.startswith("btn_pos_"):
-            pos_key = custom_id.replace("btn_pos_", "")
-
-            if jogador_ja_esta_na_lista(dados["titulares"], dados["reservas"], user_id):
-                await interaction.response.send_message("⚠️ Você já está inscrito nesta lista!", ephemeral=True)
-                return False
-
-            qtd_por_time = config_formacao.get(pos_key, 1)
-            limite_absoluto_pos = qtd_por_time * 4
-
-            total_posicao = sum(1 for item in dados["titulares"] if item['pos'] == pos_key) + sum(1 for item in dados["reservas"] if item['pos'] == pos_key)
-
-            if total_posicao >= limite_absoluto_pos:
-                await interaction.response.send_message(f"⚠️ A posição **{pos_key}** já atingiu o limite máximo absoluto de inscrições ({limite_absoluto_pos} jogadores para 4 times)!", ephemeral=True)
-                return False
-
-            limite_titulares_pos = qtd_por_time * qtd_times_ativos
-            ocupantes_pos = [item for item in dados["titulares"] if item['pos'] == pos_key]
-
-            if len(ocupantes_pos) < limite_titulares_pos:
-                dados["titulares"].append({"user": user_mention, "pos": pos_key})
-            else:
-                dados["reservas"].append({"user": user_mention, "pos": pos_key})
-
-        salvar_listas()
-
-        novo_embed = gerar_embed_dinamico(
-            dados["titulo"],
-            dados["esquema"],
-            dados["categoria"],
-            dados["titulares"],
-            dados["reservas"],
-            dados["capitaes"],
-            dados["qtd_times_ativos"]
-        )
-
-        await interaction.response.edit_message(embed=novo_embed, view=dados["view"])
-        return True
 
 @bot.command(name="comandos")
 async def comandos(ctx):
@@ -1152,7 +1168,6 @@ async def reabrir_lista(ctx):
 
     dados_alvo["fechada"] = False
     nova_view = ListaButtonsDinamica(dados_alvo["esquema"], qtd_times=dados_alvo["qtd_times_ativos"])
-    dados_alvo["view"] = nova_view
 
     channel = await obter_canal(dados_alvo["channel_id"])
 
@@ -1285,7 +1300,7 @@ async def criar_lista(ctx, *, args):
 
         global listas_ativas
         listas_ativas = carregar_dados_iniciais()
-        listas_ativas[msg.id] = {
+        listas_ativas[int(msg.id)] = {
             "titulo": titulo,
             "esquema": esquema,
             "categoria": categoria,
@@ -1294,7 +1309,6 @@ async def criar_lista(ctx, *, args):
             "capitaes": capitaes,
             "channel_id": ctx.channel.id,
             "fechada": False,
-            "view": view,
             "qtd_times_ativos": qtd_times_ativos
         }
         salvar_listas()
@@ -1312,11 +1326,11 @@ async def limpar(ctx):
     listas_ativas = carregar_dados_iniciais()
     msg_id = None
     if ctx.message.reference:
-        msg_id = ctx.message.reference.message_id
+        msg_id = int(ctx.message.reference.message_id)
     else:
         for mid, dados in reversed(list(listas_ativas.items())):
             if dados["channel_id"] == ctx.channel.id and not dados["fechada"]:
-                msg_id = mid
+                msg_id = int(mid)
                 break
 
     if not msg_id or msg_id not in listas_ativas:
@@ -1331,7 +1345,6 @@ async def limpar(ctx):
     salvar_listas()
 
     nova_view = ListaButtonsDinamica(dados["esquema"], qtd_times=2)
-    dados["view"] = nova_view
 
     channel = await obter_canal(dados["channel_id"])
     try:
@@ -1357,11 +1370,11 @@ async def simular(ctx, quantidade: int):
     listas_ativas = carregar_dados_iniciais()
     msg_id = None
     if ctx.message.reference:
-        msg_id = ctx.message.reference.message_id
+        msg_id = int(ctx.message.reference.message_id)
     else:
         for mid, dados in reversed(list(listas_ativas.items())):
             if dados["channel_id"] == ctx.channel.id and not dados["fechada"]:
-                msg_id = mid
+                msg_id = int(mid)
                 break
 
     if not msg_id or msg_id not in listas_ativas:
@@ -1411,7 +1424,7 @@ async def simular(ctx, quantidade: int):
             dados["titulo"], dados["esquema"], dados["categoria"],
             dados["titulares"], dados["reservas"], dados["capitaes"], dados["qtd_times_ativos"]
         )
-        await msg.edit(embed=novo_embed, view=dados.get("view"))
+        await msg.edit(embed=novo_embed, view=ListaButtonsDinamica(esquema, qtd_times=qtd_times_atuais))
     except Exception:
         pass
 
@@ -1432,11 +1445,11 @@ async def addtime(ctx, numero_time: int):
     listas_ativas = carregar_dados_iniciais()
     msg_id = None
     if ctx.message.reference:
-        msg_id = ctx.message.reference.message_id
+        msg_id = int(ctx.message.reference.message_id)
     else:
         for mid, dados in reversed(list(listas_ativas.items())):
             if dados["channel_id"] == ctx.channel.id and not dados["fechada"]:
-                msg_id = mid
+                msg_id = int(mid)
                 break
 
     if not msg_id or msg_id not in listas_ativas:
@@ -1469,7 +1482,6 @@ async def addtime(ctx, numero_time: int):
     dados["reservas"] = novos_reservas
 
     nova_view = ListaButtonsDinamica(dados["esquema"], qtd_times=dados["qtd_times_ativos"])
-    dados["view"] = nova_view
     salvar_listas()
 
     channel = await obter_canal(dados["channel_id"])
@@ -1487,7 +1499,7 @@ async def addtime(ctx, numero_time: int):
         )
         nova_msg = await channel.send(content="@everyone", embed=novo_embed, view=nova_view)
         del listas_ativas[msg_id]
-        listas_ativas[nova_msg.id] = dados
+        listas_ativas[int(nova_msg.id)] = dados
         salvar_listas()
 
     await ctx.send(f"🛡️ **TIME {numero_time} ABERTO!** Botões de capitães atualizados e reservas promovidos respeitando a ordem e posição exata.", delete_after=12)
@@ -1505,11 +1517,11 @@ async def remover(ctx, member: discord.Member = None):
     listas_ativas = carregar_dados_iniciais()
     msg_id = None
     if ctx.message.reference:
-        msg_id = ctx.message.reference.message_id
+        msg_id = int(ctx.message.reference.message_id)
     else:
         for mid, dados in reversed(list(listas_ativas.items())):
             if dados["channel_id"] == ctx.channel.id and not dados["fechada"]:
-                msg_id = mid
+                msg_id = int(mid)
                 break
 
     if not msg_id or msg_id not in listas_ativas:
@@ -1547,7 +1559,7 @@ async def remover(ctx, member: discord.Member = None):
     try:
         msg = await channel.fetch_message(msg_id)
         novo_embed = gerar_embed_dinamico(dados["titulo"], dados["esquema"], dados["categoria"], dados["titulares"], dados["reservas"], dados["capitaes"], dados["qtd_times_ativos"])
-        await msg.edit(embed=novo_embed, view=dados.get("view"))
+        await msg.edit(embed=novo_embed, view=ListaButtonsDinamica(dados["esquema"], qtd_times=dados["qtd_times_ativos"]))
     except Exception:
         pass
 
@@ -1567,11 +1579,11 @@ async def fechar_lista(ctx):
     listas_ativas = carregar_dados_iniciais()
     msg_id = None
     if ctx.message.reference:
-        msg_id = ctx.message.reference.message_id
+        msg_id = int(ctx.message.reference.message_id)
     else:
         for mid, dados in reversed(list(listas_ativas.items())):
             if dados["channel_id"] == ctx.channel.id and not dados["fechada"]:
-                msg_id = mid
+                msg_id = int(mid)
                 break
 
     if not msg_id or msg_id not in listas_ativas:
