@@ -33,25 +33,20 @@ DATABASE_URL = os.environ.get("DATABASE_URL")
 
 def conectar_db():
     if not DATABASE_URL:
-        print("❌ DATABASE_URL não configurada!")
         return None
     try:
-        return psycopg2.connect(DATABASE_URL, sslmode="require", connect_timeout=5)
+        url = urlparse(DATABASE_URL)
+        return psycopg2.connect(
+            database=url.path[1:],
+            user=url.username,
+            password=url.password,
+            host=url.hostname,
+            port=url.port,
+            connect_timeout=5
+        )
     except Exception as e:
-        print(f"⚠️ Erro ao conectar com SSL, tentando urlparse/sem SSL: {e}")
-        try:
-            url = urlparse(DATABASE_URL)
-            return psycopg2.connect(
-                database=url.path[1:],
-                user=url.username,
-                password=url.password,
-                host=url.hostname,
-                port=url.port,
-                connect_timeout=5
-            )
-        except Exception as e2:
-            print(f"❌ Erro fatal ao conectar no PostgreSQL: {e2}")
-            return None
+        print(f"⚠️ Erro ao conectar no PostgreSQL: {e}")
+        return None
 
 def inicializar_tabelas():
     conn = conectar_db()
@@ -85,7 +80,7 @@ def carregar_do_db(chave, padrao):
         res = cur.fetchone()
         cur.close()
         conn.close()
-        if res and res[0]:
+        if res:
             return json.loads(res[0])
     except Exception as e:
         print(f"⚠️ Erro ao carregar {chave} do banco: {e}")
@@ -94,7 +89,7 @@ def carregar_do_db(chave, padrao):
 def salvar_no_db(chave, dados):
     conn = conectar_db()
     if not conn:
-        return False
+        return
     try:
         cur = conn.cursor()
         cur.execute("""
@@ -104,11 +99,8 @@ def salvar_no_db(chave, dados):
         conn.commit()
         cur.close()
         conn.close()
-        print(f"✅ Salvo no banco com sucesso: {chave}")
-        return True
     except Exception as e:
-        print(f"❌ Erro ao salvar {chave} no banco: {e}")
-        return False
+        print(f"⚠️ Erro ao salvar {chave} no banco: {e}")
 
 def carregar_dados_iniciais():
     try:
@@ -148,12 +140,12 @@ def salvar_listas():
             serializavel[str(k)] = copia
         else:
             serializavel[str(k)] = v
-    return salvar_no_db("listas_ativas", serializavel)
+    salvar_no_db("listas_ativas", serializavel)
 
 def salvar_estats():
     global estatisticas_cla
     estatisticas_cla = normalizar_estrutura_estats(estatisticas_cla)
-    return salvar_no_db("estatisticas_cla", estatisticas_cla)
+    salvar_no_db("estatisticas_cla", estatisticas_cla)
 
 # --- CONFIGURAÇÃO DO BOT DISCORD ---
 intents = discord.Intents.default()
@@ -169,7 +161,7 @@ CANAL_DADOS_FECHADO_ID = 1572265046002638878
 CANAL_RESULTADOS_ID = 1572265122066604212
 CANAL_MELHORES_SEMANA_ID = 1572363417606430861
 
-VERSAO_ATUAL = "v5.8-NumeroPartidasEApagar-FixView-SSL"
+VERSAO_ATUAL = "v5.8-NumeroPartidasEApagar-FixView"
 ARQUIVO_VERSAO = "ultima_versao.txt"
 
 ORDEM_CATEGORIAS_MELHORES = ["GOLEIRO", "ZAGUEIRO", "VOLANTE", "MEIA", "ATAQUE"]
@@ -505,6 +497,7 @@ async def enviar_ranking_atualizado(canal_fallback=None):
     mensagens_enviadas = []
     total_mensagens = 1 + len(blocos_jogadores)
 
+    # Bloco 1: Legenda no topo + Melhores da Semana por Posição
     try:
         titulo_bloco_1 = (
             "🏆 RANKING DA SEMANA — ROIPIAU FC"
@@ -527,6 +520,7 @@ async def enviar_ranking_atualizado(canal_fallback=None):
     except Exception as e:
         print(f"❌ Erro ao enviar Bloco 1 do ranking: {e}")
 
+    # Blocos seguintes (2/3, 3/3, 4/4...): Demais jogadores e suas notas
     for idx_jog, bloco_jog in enumerate(blocos_jogadores, start=2):
         try:
             embed_jog = discord.Embed(
@@ -1248,7 +1242,6 @@ async def teste(ctx):
         pass
 
     ping_ms = round(bot.latency * 1000)
-    listas_db = carregar_dados_iniciais()
     est_db = normalizar_estrutura_estats(
         carregar_do_db("estatisticas_cla", {"jogadores": {}, "partidas": [], "partidas_totais": 0})
     )
@@ -1257,7 +1250,7 @@ async def teste(ctx):
         "🤖 **DIAGNÓSTICO E TESTE DO BOT ROIPIAU (NUVEM)** ⚽\n\n"
         f"🟢 **Status da Conexão:** Online e Operacional (PostgreSQL)\n"
         f"⚡ **Latência (Ping):** `{ping_ms}ms`\n"
-        f"📋 **Listas Ativas Salvas:** `{len(listas_db)}`\n"
+        f"📋 **Listas Ativas Salvas:** `{len(listas_ativas)}`\n"
         f"📊 **Partidas Registradas no Banco (Nuvem):** `{est_db.get('partidas_totais', 0)}`\n"
         f"🔒 **Comandos:** `!comandos`, `!listasativas`, `!reabrir`, `!limparmortas`, `!criarlista`, `!limpar`, `!simular`, `!addtime`, `!fecharlista`, `!remover`, `!ranking`, `!partidas`, `!apagarpartida`, `!relatoriodasemana`, `!teste` — **Tudo OK!**"
     )
@@ -1318,12 +1311,7 @@ async def criar_lista(ctx, *, args):
             "fechada": False,
             "qtd_times_ativos": qtd_times_ativos
         }
-        ok = salvar_listas()
-        if not ok:
-            await ctx.send(
-                "⚠️ **A lista foi criada, mas NÃO foi salva no banco PostgreSQL!** Verifique os logs do Render.",
-                delete_after=15
-            )
+        salvar_listas()
     except Exception:
         await ctx.send("⚠️ **Formato inválido!** Use: `!criarlista 352;mei;LIGA CLUBS das 17h;2;0;1`")
 
