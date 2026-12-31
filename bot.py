@@ -3,6 +3,7 @@ import re
 import random
 import json
 import asyncio
+import atexit
 from threading import Thread
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import discord
@@ -134,7 +135,12 @@ estatisticas_cla = normalizar_estrutura_estats(
 )
 _lock_listas = asyncio.Lock()
 
-def salvar_listas():
+# --- FILA / FLUSH EM SEGUNDO PLANO (WRITE-BEHIND) ---
+INTERVALO_FLUSH_LISTAS = 4.0  # segundos para agrupar cliques antes de subir ao Supabase
+_listas_dirty = False
+_flush_task = None
+
+def _serializar_listas_ativas():
     serializavel = {}
     for k, v in listas_ativas.items():
         if isinstance(v, dict):
@@ -142,12 +148,67 @@ def salvar_listas():
             serializavel[str(k)] = copia
         else:
             serializavel[str(k)] = v
-    salvar_no_db("listas_ativas", serializavel)
+    return serializavel
+
+def salvar_listas_imediato():
+    global _listas_dirty
+    salvar_no_db("listas_ativas", _serializar_listas_ativas())
+    _listas_dirty = False
+
+async def _flush_listas_apos_delay():
+    global _listas_dirty, _flush_task
+    try:
+        await asyncio.sleep(INTERVALO_FLUSH_LISTAS)
+        async with _lock_listas:
+            if _listas_dirty:
+                payload = _serializar_listas_ativas()
+                await asyncio.to_thread(salvar_no_db, "listas_ativas", payload)
+                _listas_dirty = False
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        print(f"⚠️ Erro no flush em segundo plano de listas_ativas: {e}")
+    finally:
+        _flush_task = None
+
+def agendar_salvar_listas():
+    """Marca as listas como alteradas e agenda upload agrupado em segundo plano."""
+    global _listas_dirty, _flush_task
+    _listas_dirty = True
+    try:
+        loop = asyncio.get_running_loop()
+        if _flush_task is None or _flush_task.done():
+            _flush_task = loop.create_task(_flush_listas_apos_delay())
+    except RuntimeError:
+        salvar_listas_imediato()
+
+async def flush_listas_agora():
+    """Força envio imediato ao Supabase (usar em comandos críticos)."""
+    global _listas_dirty, _flush_task
+    if _flush_task and not _flush_task.done():
+        _flush_task.cancel()
+        _flush_task = None
+    if _listas_dirty:
+        payload = _serializar_listas_ativas()
+        await asyncio.to_thread(salvar_no_db, "listas_ativas", payload)
+        _listas_dirty = False
+
+def salvar_listas():
+    """Mantém compatibilidade: agenda o salvamento em segundo plano."""
+    agendar_salvar_listas()
 
 def salvar_estats():
     global estatisticas_cla
     estatisticas_cla = normalizar_estrutura_estats(estatisticas_cla)
     salvar_no_db("estatisticas_cla", estatisticas_cla)
+
+@atexit.register
+def _flush_ao_sair():
+    if _listas_dirty:
+        try:
+            salvar_listas_imediato()
+        except Exception:
+            pass
 
 async def responder_efemero_seguro(interaction: discord.Interaction, mensagem: str):
     try:
@@ -174,7 +235,7 @@ CANAL_DADOS_FECHADO_ID = 1572265046002638878
 CANAL_RESULTADOS_ID = 1572265122066604212
 CANAL_MELHORES_SEMANA_ID = 1572363417606430861
 
-VERSAO_ATUAL = "v5.9-DeferFix-Pooler"
+VERSAO_ATUAL = "v5.10-WriteBehind-Cache"
 ARQUIVO_VERSAO = "ultima_versao.txt"
 
 ORDEM_CATEGORIAS_MELHORES = ["GOLEIRO", "ZAGUEIRO", "VOLANTE", "MEIA", "ATAQUE"]
@@ -503,14 +564,13 @@ async def enviar_ranking_atualizado(canal_fallback=None):
         "🎮 **Partidas jogadas**\n"
         "⚽ **Gols**\n"
         "🎯 **Assistências**\n"
-        "Siglas: `ATD`/`ATE`/`ATA` (Ataque) • `MEI`/`ME`/`MD`/`MCD`/`MCE`/`ALA` (Meia) • "
+        "Siglas: `ATD`/`ATE`/`ATA` (Ataque) • `MEI`/`ME`/`MD`/`MEE`/`MED`/`MCD`/`MCE`/`ALA` (Meia) • "
         "`VOL`/`VLD`/`VLE` (Volantes) • `ZAG`/`ZGE`/`ZGD`/`LAT`/`LE`/`LD` (Zagueiro) • `GL`/`GOL` (Goleiro)"
     )
 
     mensagens_enviadas = []
     total_mensagens = 1 + len(blocos_jogadores)
 
-    # Bloco 1: Legenda no topo + Melhores da Semana por Posição
     try:
         titulo_bloco_1 = (
             "🏆 RANKING DA SEMANA — ROI PAU ES"
@@ -533,7 +593,6 @@ async def enviar_ranking_atualizado(canal_fallback=None):
     except Exception as e:
         print(f"❌ Erro ao enviar Bloco 1 do ranking: {e}")
 
-    # Blocos seguintes (2/3, 3/3, 4/4...): Demais jogadores e suas notas
     for idx_jog, bloco_jog in enumerate(blocos_jogadores, start=2):
         try:
             embed_jog = discord.Embed(
@@ -690,8 +749,9 @@ class ListaButtonsDinamica(discord.ui.View):
 
         global listas_ativas
         async with _lock_listas:
-            listas_ativas = carregar_dados_iniciais()
             msg_id = int(interaction.message.id)
+            if msg_id not in listas_ativas:
+                listas_ativas = carregar_dados_iniciais()
             if msg_id not in listas_ativas:
                 await responder_efemero_seguro(interaction, "⚠️ Esta lista expirou na memória do bot. Crie uma nova com !criarlista.")
                 return False
@@ -785,7 +845,7 @@ class ListaButtonsDinamica(discord.ui.View):
                     dados["reservas"].append({"user": user_mention, "pos": pos_key})
 
             listas_ativas[msg_id] = dados
-            salvar_listas()
+            agendar_salvar_listas()
 
             novo_embed = gerar_embed_dinamico(
                 dados["titulo"],
@@ -825,8 +885,8 @@ async def on_ready():
                     changelog_msg = (
                         f"🚀 **ROI PAU ES Bot atualizado com sucesso!** (Versão {VERSAO_ATUAL})\n\n"
                         "📋 **O que há de novo:**\n"
-                        "• **Defer Imediato & Lock:** Menos chance de timeout 10062 em picos de cliques.\n"
-                        "• **Numeração de Partidas (`#1`, `#2`...):** Cada partida fica numerada no canal de resultados e salva no banco.\n"
+                        "• **Cache + Salvamento em Lote (4s):** Cliques instantâneos na memória com upload agrupado ao Supabase.\n"
+                        "• **Posições FC 27:** `MEE` e `MED` liberadas no canal de estatísticas.\n"
                         "• **Comando `!apagarpartida <número>`:** Desfaz uma partida duplicada ou lançada errado e atualiza o ranking automaticamente."
                     )
                     await channel.send(changelog_msg)
@@ -925,7 +985,11 @@ async def on_message(message):
                     nome_digitado = partes[0].strip()
                     posicao = partes[1].upper()
 
-                    posicoes_validas = ["ATD", "ATE", "ATA", "GL", "GOL", "ZAG", "ZGE", "ZGD", "LAT", "LE", "LD", "VLE", "VLD", "VOL", "MEI", "ME", "MD", "ALA", "MCE", "MCD"]
+                    posicoes_validas = [
+                        "ATD", "ATE", "ATA", "GL", "GOL", "ZAG", "ZGE", "ZGD",
+                        "LAT", "LE", "LD", "VLE", "VLD", "VOL", "MEI", "ME", "MD",
+                        "MEE", "MED", "ALA", "MCE", "MCD"
+                    ]
                     if posicao not in posicoes_validas:
                         erros_linhas.append(f"{linha} (Posição '{posicao}' inválida)")
                         continue
@@ -1136,7 +1200,7 @@ async def listas_ativas_cmd(ctx):
 
     global listas_ativas
     async with _lock_listas:
-        listas_ativas = carregar_dados_iniciais()
+        await flush_listas_agora()
         abertas = {mid: dados for mid, dados in listas_ativas.items() if not dados["fechada"]}
 
     if not abertas:
@@ -1178,7 +1242,6 @@ async def reabrir_lista(ctx):
 
     global listas_ativas
     async with _lock_listas:
-        listas_ativas = carregar_dados_iniciais()
         msg_id_alvo = None
         dados_alvo = None
         for mid, dados in reversed(list(listas_ativas.items())):
@@ -1215,7 +1278,7 @@ async def reabrir_lista(ctx):
             listas_ativas[nova_msg.id] = dados_alvo
             await ctx.send("🔄 **A mensagem anterior tinha sido apagada!** Recriei a lista atualizada com sucesso.", delete_after=12)
 
-        salvar_listas()
+        await flush_listas_agora()
 
 @bot.command(name="limparmortas")
 async def limpar_mortas(ctx):
@@ -1226,7 +1289,6 @@ async def limpar_mortas(ctx):
 
     global listas_ativas
     async with _lock_listas:
-        listas_ativas = carregar_dados_iniciais()
         removidas = 0
         ids_para_remover = []
 
@@ -1253,7 +1315,7 @@ async def limpar_mortas(ctx):
             del listas_ativas[mid]
 
         if removidas > 0:
-            salvar_listas()
+            await flush_listas_agora()
             await ctx.send(f"🧹 **Limpeza concluída!** `{removidas}` listas órfãs/apagadas foram removidas do sistema.", delete_after=12)
         else:
             await ctx.send("✨ **Tudo limpo!** Nenhuma lista órfã encontrada no sistema.", delete_after=10)
@@ -1324,7 +1386,6 @@ async def criar_lista(ctx, *, args):
 
         global listas_ativas
         async with _lock_listas:
-            listas_ativas = carregar_dados_iniciais()
             listas_ativas[int(msg.id)] = {
                 "titulo": titulo,
                 "esquema": esquema,
@@ -1336,7 +1397,7 @@ async def criar_lista(ctx, *, args):
                 "fechada": False,
                 "qtd_times_ativos": qtd_times_ativos
             }
-            salvar_listas()
+            await flush_listas_agora()
     except Exception:
         await ctx.send("⚠️ **Formato inválido!** Use: `!criarlista 352;mei;LIGA CLUBS das 17h;2;0;1`")
 
@@ -1349,7 +1410,6 @@ async def limpar(ctx):
 
     global listas_ativas
     async with _lock_listas:
-        listas_ativas = carregar_dados_iniciais()
         msg_id = None
         if ctx.message.reference:
             msg_id = int(ctx.message.reference.message_id)
@@ -1368,7 +1428,7 @@ async def limpar(ctx):
         dados["reservas"] = []
         dados["qtd_times_ativos"] = 2
         dados["capitaes"] = {i: None for i in range(4)}
-        salvar_listas()
+        await flush_listas_agora()
 
     nova_view = ListaButtonsDinamica(dados["esquema"], qtd_times=2)
 
@@ -1394,7 +1454,6 @@ async def simular(ctx, quantidade: int):
 
     global listas_ativas
     async with _lock_listas:
-        listas_ativas = carregar_dados_iniciais()
         msg_id = None
         if ctx.message.reference:
             msg_id = int(ctx.message.reference.message_id)
@@ -1442,7 +1501,7 @@ async def simular(ctx, quantidade: int):
 
         dados["titulares"] = titulares
         dados["reservas"] = reservas
-        salvar_listas()
+        await flush_listas_agora()
 
     channel = await obter_canal(dados["channel_id"])
     try:
@@ -1470,7 +1529,6 @@ async def addtime(ctx, numero_time: int):
 
     global listas_ativas
     async with _lock_listas:
-        listas_ativas = carregar_dados_iniciais()
         msg_id = None
         if ctx.message.reference:
             msg_id = int(ctx.message.reference.message_id)
@@ -1510,7 +1568,6 @@ async def addtime(ctx, numero_time: int):
         dados["reservas"] = novos_reservas
 
         nova_view = ListaButtonsDinamica(dados["esquema"], qtd_times=dados["qtd_times_ativos"])
-        salvar_listas()
 
         channel = await obter_canal(dados["channel_id"])
         try:
@@ -1528,7 +1585,8 @@ async def addtime(ctx, numero_time: int):
             nova_msg = await channel.send(content="@everyone", embed=novo_embed, view=nova_view)
             del listas_ativas[msg_id]
             listas_ativas[int(nova_msg.id)] = dados
-            salvar_listas()
+
+        await flush_listas_agora()
 
     await ctx.send(f"🛡️ **TIME {numero_time} ABERTO!** Botões de capitães atualizados e reservas promovidos respeitando a ordem e posição exata.", delete_after=12)
 
@@ -1543,7 +1601,6 @@ async def remover(ctx, member: discord.Member = None):
 
     global listas_ativas
     async with _lock_listas:
-        listas_ativas = carregar_dados_iniciais()
         msg_id = None
         if ctx.message.reference:
             msg_id = int(ctx.message.reference.message_id)
@@ -1582,7 +1639,7 @@ async def remover(ctx, member: discord.Member = None):
             if extrair_id(v) == user_id:
                 capitaes_dict[k] = None
         dados["capitaes"] = capitaes_dict
-        salvar_listas()
+        await flush_listas_agora()
 
     channel = await obter_canal(dados["channel_id"])
     try:
@@ -1606,7 +1663,6 @@ async def fechar_lista(ctx):
 
     global listas_ativas
     async with _lock_listas:
-        listas_ativas = carregar_dados_iniciais()
         msg_id = None
         if ctx.message.reference:
             msg_id = int(ctx.message.reference.message_id)
@@ -1622,7 +1678,6 @@ async def fechar_lista(ctx):
 
         dados = listas_ativas[msg_id]
         dados["fechada"] = True
-        salvar_listas()
 
     esquema = dados["esquema"]
     config_formacao = FORMAGOES.get(esquema, FORMAGOES["352"])
@@ -1685,9 +1740,8 @@ async def fechar_lista(ctx):
 
     dados["reservas"] = novos_reservas
     async with _lock_listas:
-        listas_ativas = carregar_dados_iniciais()
         listas_ativas[msg_id] = dados
-        salvar_listas()
+        await flush_listas_agora()
 
     for i in range(qtd_times):
         if i not in capitaes_atribuidos or not capitaes_atribuidos[i] or "*A definir" in str(capitaes_atribuidos[i]):
